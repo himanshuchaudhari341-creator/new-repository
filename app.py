@@ -345,6 +345,15 @@ def _human_age(days: int) -> str:
     return ", ".join(parts)
 
 
+def _short_age(days: int) -> str:
+    years, rem = divmod(days, 365)
+    if years:
+        return f"{years}y {rem // 30}m"
+    if rem >= 30:
+        return f"{rem // 30}m {rem % 30}d"
+    return f"{days}d"
+
+
 def get_domain_age(domain: str, is_shared_platform: bool = False) -> dict:
     if IP_REGEX.match(domain):
         return {"available": False, "error": "Domain age is not applicable to raw IP addresses."}
@@ -373,6 +382,7 @@ def get_domain_age(domain: str, is_shared_platform: bool = False) -> dict:
         "source": info["source"],
         "age_days": age_days,
         "age_human": _human_age(age_days),
+        "age_short": _short_age(age_days),
     })
     return result
 
@@ -515,7 +525,7 @@ def _ensure_chromium_installed():
         return {"ok": False, "error": str(e)}
 
 
-def _headless_worker(url: str) -> dict:
+def _headless_worker(url: str, color_scheme: str = "dark") -> dict:
     """Runs in its own thread (see _scrape_headless). One browser session
     gives us BOTH the rendered HTML and the screenshot."""
     import asyncio
@@ -537,13 +547,19 @@ def _headless_worker(url: str) -> dict:
         try:
             context = browser.new_context(
                 user_agent=USER_AGENT,
-                viewport={"width": 1366, "height": 768},
+                viewport={"width": 1920, "height": 1080},
+                device_scale_factor=1,
+                color_scheme=color_scheme,  # "dark" / "light" — match the viewer's real browser
                 locale="en-US",
                 # Phishing sites very often have broken/self-signed certs.
                 # The SSL layer reports that separately; here we still
                 # want to SEE the page.
                 ignore_https_errors=True,
                 accept_downloads=False,
+            )
+            # Reduce trivial headless detection so sites render like a real browser.
+            context.add_init_script(
+                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
             )
             page = context.new_page()
             page.set_default_timeout(HEADLESS_TIMEOUT_MS)
@@ -561,7 +577,31 @@ def _headless_worker(url: str) -> dict:
                     page.wait_for_load_state(state, timeout=ms)
                 except PWTimeout:
                     pass
-            page.wait_for_timeout(1500)  # let client-side JS finish
+
+            # --- make sure the page is REALLY painted before the screenshot ---
+            # (text was missing because web fonts / JS content weren't ready)
+            try:
+                page.wait_for_function(
+                    "() => document.body && document.body.innerText.trim().length > 40",
+                    timeout=6000,
+                )
+            except PWTimeout:
+                pass
+            try:  # web fonts
+                page.evaluate(
+                    "() => Promise.race([document.fonts ? document.fonts.ready : true,"
+                    " new Promise(r => setTimeout(r, 4000))]).then(() => true)"
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            try:  # images still loading
+                page.evaluate(
+                    "() => Promise.all(Array.from(document.images).filter(i => !i.complete)"
+                    ".map(i => new Promise(r => { i.onload = i.onerror = r; setTimeout(r, 3000); })))"
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            page.wait_for_timeout(1500)  # final settle for animations / hydration
 
             final_url = page.url
             html = page.content()
@@ -577,7 +617,7 @@ def _headless_worker(url: str) -> dict:
             "status_code": status_code, "screenshot": screenshot}
 
 
-def _scrape_headless(url: str) -> dict:
+def _scrape_headless(url: str, color_scheme: str = "dark") -> dict:
     """Renders the page in real headless Chromium: executes JavaScript and
     captures a screenshot of the front page."""
     try:
@@ -594,7 +634,7 @@ def _scrape_headless(url: str) -> dict:
     from concurrent.futures import ThreadPoolExecutor
     try:
         with ThreadPoolExecutor(max_workers=1) as ex:
-            raw = ex.submit(_headless_worker, url).result(timeout=HEADLESS_HARD_TIMEOUT_S)
+            raw = ex.submit(_headless_worker, url, color_scheme).result(timeout=HEADLESS_HARD_TIMEOUT_S)
     except Exception as e:  # noqa: BLE001
         return {"success": False,
                 "error": f"Headless browser scrape failed: {type(e).__name__}: {e}"}
@@ -611,7 +651,7 @@ def _scrape_headless(url: str) -> dict:
     }
 
 
-def scrape_site_content(url: str, capture_screenshot: bool = True) -> dict:
+def scrape_site_content(url: str, capture_screenshot: bool = True, color_scheme: str = "dark") -> dict:
     """Pipeline:
       1. Fast static scrape (requests + BeautifulSoup).
       2. Headless Chromium whenever we need a screenshot, the static scrape
@@ -626,7 +666,7 @@ def scrape_site_content(url: str, capture_screenshot: bool = True) -> dict:
     if static_ok and not static_thin and not capture_screenshot:
         return static_result
 
-    headless = _scrape_headless(url)
+    headless = _scrape_headless(url, color_scheme)
 
     if not headless.get("success"):
         static_result["headless_fallback_error"] = headless.get("error")
@@ -845,8 +885,13 @@ def main():
         st.caption("Welcome to ShealdX — your trusted shield against phishing threats.")
 
     url_input = st.text_input("🔗 Enter a target URL to analyze", placeholder="e.g. https://example.com/login")
-    capture_shot = st.checkbox("📸 Capture website screenshot (slower, uses headless browser)", value=True)
-    analyze_clicked = st.button("🔍 Analyze URL", type="primary")
+
+    opt1, opt2, opt3 = st.columns([2, 1, 1])
+    capture_shot = opt1.checkbox("📸 Capture website screenshot (uses headless browser)", value=True)
+    theme_choice = opt2.selectbox("🎨 Screenshot theme", ["Dark", "Light"], index=0,
+                                  help="Many sites render differently in dark/light mode. Pick the one that matches your own browser.")
+    opt3.markdown("<div style='height:1.9rem'></div>", unsafe_allow_html=True)
+    analyze_clicked = opt3.button("🔍 Analyze URL", type="primary", use_container_width=True)
 
     if not analyze_clicked:
         st.info("Paste a URL above and click **Analyze URL** to begin.")
@@ -872,7 +917,8 @@ def main():
         domain_age = get_domain_age(features["domain"], features["is_free_hosting_platform"])
 
     with st.spinner("Scraping live page content & capturing screenshot..."):
-        content = scrape_site_content(url, capture_screenshot=capture_shot)
+        content = scrape_site_content(url, capture_screenshot=capture_shot,
+                                      color_scheme=theme_choice.lower())
 
     with st.spinner("Running heuristic risk scoring..."):
         heuristic = compute_heuristic_score(features, ssl_info, content, domain_age)
@@ -884,126 +930,129 @@ def main():
     verdict = combine_verdict(heuristic, ai_result)
     geo = get_ip_and_location(features["domain"])
 
+    # ------------------------------------------------------------------ verdict
     st.divider()
     st.subheader("📊 Final Verdict")
     risk_badge(verdict["final_risk_level"])
 
-    col1, col2, col3, col4, col5 = st.columns(5)
-    col1.metric("Final Risk Level", verdict["final_risk_level"])
-    col2.metric("Confidence Score", f"{verdict['final_confidence']}%")
-    col3.metric("Heuristic Score", f"{heuristic['score']}%")
-    col4.metric("SSL Valid", "Yes" if ssl_info.get("valid") else "No")
-    col5.metric("Domain Age", domain_age["age_human"] if domain_age.get("available") else "Unknown")
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("Final Risk Level", verdict["final_risk_level"])
+    m2.metric("Confidence Score", f"{verdict['final_confidence']}%")
+    m3.metric("Heuristic Score", f"{heuristic['score']}%")
+    m4.metric("SSL Valid", "Yes" if ssl_info.get("valid") else "No")
+    m5.metric("Domain Age", domain_age["age_short"] if domain_age.get("available") else "Unknown")
     st.caption(f"🧾 **Assessment Basis:** {verdict['basis']}")
 
-    st.divider()
+    tab_over, tab_shot, tab_tech, tab_ai = st.tabs(
+        ["📋 Overview", "📸 Website Preview", "🔬 Technical Details", "🤖 AI Threat Intelligence"]
+    )
 
-    # --- PROFESSIONAL CHECKPHISH STYLE GRID LAYOUT ---
-    st.subheader("📊 Scan Results")
-    res_col1, res_col2 = st.columns(2)
-
-    with res_col1:
-        st.markdown(f"**Source URL:** `{url}`")
-        st.markdown(f"**Brand:** {ai_result.get('impersonated_brand', 'None detected') if ai_result else 'N/A'}")
-        st.markdown(f"**IP Address:** `{geo['ip']}`")
-        st.markdown(f"**Detection Date:** {datetime.now().strftime('%B %d %Y, %H:%M:%S')}")
-
-    with res_col2:
-        st.markdown(f"**TLD:** {features['domain'].split('.')[-1] if '.' in features['domain'] else features['domain']}")
-        st.markdown(f"**Location:** {geo['location']}")
-        st.markdown(f"**Hosting Provider:** {geo['org']}")
-        st.markdown(f"**Certificate Details:** {ssl_info.get('issuer', 'N/A')}: {ssl_info.get('subject', features['domain'])}")
-
-    st.markdown("#### 📅 Domain Registration")
-    if domain_age.get("available"):
-        da1, da2, da3 = st.columns(3)
-        da1.markdown(f"**Registered On:** {domain_age['created']}")
-        da1.markdown(f"**Domain Age:** {domain_age['age_human']} ({domain_age['age_days']} days)")
-        da2.markdown(f"**Expires On:** {domain_age.get('expires') or 'N/A'}")
-        da2.markdown(f"**Registrar:** {domain_age.get('registrar') or 'N/A'}")
-        da3.markdown(f"**Checked Domain:** `{domain_age['registrable_domain']}`")
-        da3.markdown(f"**Source:** {domain_age['source']}")
-        if domain_age.get("shared_platform"):
-            st.info("ℹ️ This site is hosted on a shared platform, so this age belongs to the **hosting platform**, not to this specific site.")
-        elif domain_age["age_days"] < 30:
-            st.error("🚨 This domain was registered less than 30 days ago — a very common phishing pattern.")
-        elif domain_age["age_days"] < 90:
-            st.warning("⚠️ This domain is less than 3 months old.")
-    else:
-        st.warning(f"Domain age unavailable: {domain_age.get('error', 'unknown reason')}")
-
-    st.markdown("#### 📸 Website Preview (Front Page)")
-    if content.get("screenshot"):
-        st.image(content["screenshot"],
-                 caption=f"Rendered front page of {content.get('final_url', url)}",
-                 use_container_width=True)
-    elif not capture_shot:
-        st.caption("Screenshot capture was turned off.")
-    else:
-        st.warning(f"Screenshot could not be captured: {content.get('screenshot_error') or content.get('headless_fallback_error') or 'page did not render'}")
-
-    st.divider()
-
-    left, right = st.columns(2)
-
-    with left:
-        st.subheader("🧬 URL & Domain Heuristics")
-        st.write(f"**Domain:** `{features['domain']}`")
-        st.write(f"**HTTPS:** {'✅ Yes' if features['is_https'] else '❌ No'}")
-        st.write(f"**URL Length:** {features['url_length']} characters")
-
-        if heuristic["score"] > 0 and heuristic["broken_rules"]:
-            st.markdown("#### ⚠️ Broken Heuristic Rules / Violated Points:")
-            for rule in heuristic["broken_rules"]:
-                st.markdown(f"- ❌ {rule}")
+    # ----------------------------------------------------------------- overview
+    with tab_over:
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown(f"**Source URL:** `{url}`")
+            st.markdown(f"**Brand:** {ai_result.get('impersonated_brand', 'None detected') if ai_result else 'N/A'}")
+            st.markdown(f"**IP Address:** `{geo['ip']}`")
+            st.markdown(f"**Detection Date:** {datetime.now().strftime('%B %d %Y, %H:%M:%S')}")
+        with c2:
+            st.markdown(f"**TLD:** {features['domain'].split('.')[-1] if '.' in features['domain'] else features['domain']}")
+            st.markdown(f"**Location:** {geo['location']}")
+            st.markdown(f"**Hosting Provider:** {geo['org']}")
+            st.markdown(f"**Certificate:** {ssl_info.get('issuer', 'N/A')}: {ssl_info.get('subject', features['domain'])}")
 
         st.markdown("---")
-        st.subheader("🔒 SSL Certificate")
-        if ssl_info.get("valid"):
-            st.success("Valid SSL handshake established.")
-            st.write(f"**Issued to:** {ssl_info.get('subject')}")
-            st.write(f"**Issuer:** {ssl_info.get('issuer')}")
+        st.markdown("##### 📅 Domain Registration")
+        if domain_age.get("available"):
+            d1, d2 = st.columns(2)
+            with d1:
+                st.markdown(f"**Registered On:** {domain_age['created']}")
+                st.markdown(f"**Domain Age:** {domain_age['age_human']} ({domain_age['age_days']} days)")
+                st.markdown(f"**Checked Domain:** `{domain_age['registrable_domain']}`")
+            with d2:
+                st.markdown(f"**Expires On:** {domain_age.get('expires') or 'N/A'}")
+                st.markdown(f"**Registrar:** {domain_age.get('registrar') or 'N/A'}")
+                st.markdown(f"**Data Source:** {domain_age['source']}")
+            if domain_age.get("shared_platform"):
+                st.info("ℹ️ This site is hosted on a shared platform, so this age belongs to the **hosting platform**, not this specific site.")
+            elif domain_age["age_days"] < 30:
+                st.error("🚨 This domain was registered less than 30 days ago — a very common phishing pattern.")
+            elif domain_age["age_days"] < 90:
+                st.warning("⚠️ This domain is less than 3 months old.")
         else:
-            st.error(f"SSL verification failed: {ssl_info.get('error')}")
+            st.warning(f"Domain age unavailable: {domain_age.get('error', 'unknown reason')}")
 
-    with right:
-        st.subheader("🌐 Live Content Scan")
-        if content.get("success"):
-            st.success("Page fetched successfully.")
-            if content.get("rendered_with_js") and content.get("static_was_thin"):
-                st.caption("🧭 Page builds its content with JavaScript — read via headless browser.")
-            elif content.get("rendered_with_js") and content.get("static_failed"):
-                st.caption(f"🧭 Direct request failed ({content.get('static_error')}), so the page was opened in a headless browser instead.")
-            if content.get("looks_blocked"):
-                st.warning("🛑 The site is showing a CAPTCHA / bot-check, so real page content may be hidden from the scanner.")
-            if content.get("headless_fallback_error") and not content.get("rendered_with_js"):
-                st.warning(f"🧭 Headless browser fallback was attempted but failed: `{content.get('headless_fallback_error')}`")
+    # --------------------------------------------------------------- screenshot
+    with tab_shot:
+        if content.get("screenshot"):
+            st.image(content["screenshot"], use_container_width=True)
+            st.caption(f"Rendered front page of `{content.get('final_url', url)}` — {theme_choice} theme, 1920×1080 viewport.")
+        elif not capture_shot:
+            st.info("Screenshot capture was turned off.")
+        else:
+            st.warning(f"Screenshot could not be captured: {content.get('screenshot_error') or content.get('headless_fallback_error') or 'page did not render'}")
 
-            with st.expander("ℹ️ Click here for detailed URL & Page Information"):
-                st.markdown(f"**Target URL:** `{features['full_url']}`")
+    # ---------------------------------------------------------------- technical
+    with tab_tech:
+        left, right = st.columns(2)
+
+        with left:
+            st.markdown("##### 🧬 URL & Domain Heuristics")
+            st.write(f"**Domain:** `{features['domain']}`")
+            st.write(f"**HTTPS:** {'✅ Yes' if features['is_https'] else '❌ No'}")
+            st.write(f"**URL Length:** {features['url_length']} characters")
+
+            if heuristic["score"] > 0 and heuristic["broken_rules"]:
+                st.markdown("**⚠️ Broken heuristic rules:**")
+                for rule in heuristic["broken_rules"]:
+                    st.markdown(f"- ❌ {rule}")
+
+            st.markdown("---")
+            st.markdown("##### 🔒 SSL Certificate")
+            if ssl_info.get("valid"):
+                st.success("Valid SSL handshake established.")
+                st.write(f"**Issued to:** {ssl_info.get('subject')}")
+                st.write(f"**Issuer:** {ssl_info.get('issuer')}")
+            else:
+                st.error(f"SSL verification failed: {ssl_info.get('error')}")
+
+        with right:
+            st.markdown("##### 🌐 Live Content Scan")
+            if content.get("success"):
+                st.success("Page fetched successfully.")
+                if content.get("rendered_with_js") and content.get("static_was_thin"):
+                    st.caption("🧭 Page builds its content with JavaScript — read via headless browser.")
+                elif content.get("rendered_with_js") and content.get("static_failed"):
+                    st.caption(f"🧭 Direct request failed ({content.get('static_error')}), so the page was opened in a headless browser instead.")
+                if content.get("looks_blocked"):
+                    st.warning("🛑 The site is showing a CAPTCHA / bot-check, so real page content may be hidden from the scanner.")
+                if content.get("headless_fallback_error") and not content.get("rendered_with_js"):
+                    st.warning(f"🧭 Headless browser fallback was attempted but failed: `{content.get('headless_fallback_error')}`")
+
                 st.markdown(f"**Final Destination:** `{content.get('final_url', features['full_url'])}`")
                 st.markdown(f"**Page Title:** {content.get('title') or 'N/A'}")
-                st.markdown(f"**Forms Detected:** {content['form_count']} | **Password Fields:** {content['password_field_count']}")
+                st.markdown(f"**Forms Detected:** {content['form_count']} &nbsp;|&nbsp; **Password Fields:** {content['password_field_count']}")
                 st.markdown("**Page Content / Purpose Preview:**")
                 preview = content.get("clean_preview") or "No readable text content was found on this page."
                 st.info(preview[:600] + ("..." if len(preview) > 600 else ""))
+            else:
+                st.warning(f"Could not scrape live content: {content.get('error')}")
+
+    # ----------------------------------------------------------------------- AI
+    with tab_ai:
+        if ai_result:
+            risk_badge(ai_result["risk_level"])
+            st.write(f"**Summary:** {ai_result.get('summary', 'N/A')}")
+            st.write(f"**Suspected impersonated brand:** {ai_result.get('impersonated_brand', 'None detected')}")
+            if ai_result.get("red_flags"):
+                st.markdown("**🚩 Red flags:**")
+                for flag in ai_result["red_flags"]:
+                    st.markdown(f"- {flag}")
+            st.info(f"💡 **Recommendation:** {ai_result.get('recommendation', 'N/A')}")
+            with st.expander("📋 View Structured Response Data (JSON)"):
+                st.code(json.dumps(ai_result, indent=4), language="json")
         else:
-            st.warning(f"Could not scrape live content: {content.get('error')}")
-
-    st.divider()
-    st.subheader("🤖 ShealdX AI Threat Intelligence")
-    if ai_result:
-        risk_badge(ai_result["risk_level"])
-        st.write(f"**Summary:** {ai_result.get('summary', 'N/A')}")
-        st.write(f"**Suspected impersonated brand:** {ai_result.get('impersonated_brand', 'None detected')}")
-
-        st.markdown("### JSON Format")
-        with st.expander("📋 View Structured Response Data"):
-            st.code(json.dumps(ai_result, indent=4), language="json")
-
-        st.info(f"💡 **Recommendation:** {ai_result.get('recommendation', 'N/A')}")
-    else:
-        st.warning(f"AI analysis unavailable: {ai_error}")
+            st.warning(f"AI analysis unavailable: {ai_error}")
 
     st.divider()
     st.caption("Analysis completed successfully.")
