@@ -500,7 +500,8 @@ def _scrape_static(url: str) -> dict:
 
 
 HEADLESS_TIMEOUT_MS = 15000
-HEADLESS_HARD_TIMEOUT_S = 75
+HEADLESS_HARD_TIMEOUT_S = 110
+HEADLESS_NAV_TIMEOUT_MS = 35000
 THIN_CONTENT_CHAR_THRESHOLD = 250
 
 
@@ -570,13 +571,17 @@ def _headless_worker(url: str, color_scheme: str = "dark") -> dict:
 
             response = None
             try:
-                response = page.goto(url, wait_until="domcontentloaded")
+                # "commit" = server answered and navigation started. Much more
+                # forgiving than waiting for DOMContentLoaded on slow /
+                # far-away sites; we then wait for the later states ourselves.
+                response = page.goto(url, wait_until="commit", timeout=HEADLESS_NAV_TIMEOUT_MS)
             except PWTimeout:
-                # Slow page: keep whatever has rendered so far.
-                if page.url in ("", "about:blank"):
-                    raise
+                raise RuntimeError(
+                    f"The site did not respond within {HEADLESS_NAV_TIMEOUT_MS // 1000}s from the scanner's server. "
+                    "It may be slow from this region, geo-restricted, or blocking datacenter/bot traffic."
+                )
 
-            for state, ms in (("load", 6000), ("networkidle", 3000)):
+            for state, ms in (("domcontentloaded", 15000), ("load", 8000), ("networkidle", 3000)):
                 try:
                     page.wait_for_load_state(state, timeout=ms)
                 except PWTimeout:
@@ -925,10 +930,14 @@ def main():
     theme_choice = opt2.selectbox("🎨 Screenshot theme", ["Dark", "Light"], index=0,
                                   help="Many sites render differently in dark/light mode. Pick the one that matches your own browser.")
     opt3.markdown("<div style='height:1.9rem'></div>", unsafe_allow_html=True)
-    analyze_clicked = opt3.button("🔍 Analyze URL", type="primary", use_container_width=True)
+    analyze_clicked = opt3.button("🔍 Analyze URL", type="primary", width="stretch")
 
     if not analyze_clicked:
-        st.info("Paste a URL above and click **Analyze URL** to begin.")
+        saved = st.session_state.get("scan")
+        if saved:
+            render_results(**saved)  # keeps results visible after any widget click
+        else:
+            st.info("Paste a URL above and click **Analyze URL** to begin.")
         return
 
     if not url_input.strip():
@@ -964,6 +973,23 @@ def main():
     verdict = combine_verdict(heuristic, ai_result)
     geo = get_ip_and_location(features["domain"])
 
+    scan = dict(
+        url=url, features=features, ssl_info=ssl_info, domain_age=domain_age,
+        content=content, heuristic=heuristic, ai_result=ai_result, ai_error=ai_error,
+        verdict=verdict, geo=geo, capture_shot=capture_shot, theme_used=theme_choice,
+    )
+    st.session_state["scan"] = scan
+    render_results(**scan)
+
+
+@st.dialog("📸 Website Screenshot", width="large")
+def show_screenshot_dialog(img_bytes: bytes, caption: str):
+    st.image(img_bytes, width="stretch")
+    st.caption(caption)
+
+
+def render_results(url, features, ssl_info, domain_age, content, heuristic,
+                   ai_result, ai_error, verdict, geo, capture_shot, theme_used):
     # ------------------------------------------------------------------ verdict
     st.divider()
     st.subheader("📊 Final Verdict")
@@ -1019,8 +1045,11 @@ def main():
     # --------------------------------------------------------------- screenshot
     with tab_shot:
         if content.get("screenshot"):
-            st.image(content["screenshot"], use_container_width=True)
-            st.caption(f"Rendered front page of `{content.get('final_url', url)}` — {theme_choice} theme, 1920×1080 viewport.")
+            shot_caption = f"Rendered front page of `{content.get('final_url', url)}` — {theme_used} theme, 1920×1080 viewport."
+            st.image(content["screenshot"], width="stretch")
+            if st.button("🔎 Click to enlarge screenshot", key="enlarge_shot"):
+                show_screenshot_dialog(content["screenshot"], shot_caption)
+            st.caption(shot_caption)
         elif not capture_shot:
             st.info("Screenshot capture was turned off.")
         else:
