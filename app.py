@@ -43,6 +43,10 @@ logging.getLogger("google_genai.models").setLevel(logging.ERROR)
 
 APP_TITLE = "🛡️ ShealdX Professional"
 AI_MODEL = "gemini-3.6-flash"
+# If the primary model is overloaded (503/429) we automatically try the next
+# one. Unknown/retired model names are simply skipped (404), so this list is
+# safe to edit. Override the primary with env var SHEALDX_MODEL if needed.
+AI_MODEL_FALLBACKS = ["gemini-3.7-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
 REQUEST_TIMEOUT = 12
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -806,7 +810,23 @@ def build_ai_prompt(features: dict, ssl_info: dict, content: dict, heuristic: di
     return "Analyze the following target for phishing risk. Data:\n\n" + json.dumps(payload, indent=2, default=str)
 
 
-def analyze_with_ai(api_key: str, prompt: str, max_retries: int = 3):
+def _is_overloaded_error(msg: str) -> bool:
+    m = msg.lower()
+    return any(k in m for k in ("503", "unavailable", "overloaded", "high demand",
+                                "429", "resource_exhausted", "500", "504",
+                                "deadline", "timed out", "timeout"))
+
+
+def _is_model_missing_error(msg: str) -> bool:
+    m = msg.lower()
+    return "404" in m or "not found" in m or "is not supported" in m
+
+
+def analyze_with_ai(api_key: str, prompt: str, max_retries: int = 4):
+    """Calls Gemini with exponential backoff on overload (503/429) and an
+    automatic fallback to other models if the primary stays busy."""
+    import random
+
     if not GENAI_SDK_AVAILABLE or not api_key:
         return None, "AI engine dependency or API key not available."
 
@@ -814,23 +834,37 @@ def analyze_with_ai(api_key: str, prompt: str, max_retries: int = 3):
     config = genai_types.GenerateContentConfig(
         system_instruction=SYSTEM_INSTRUCTION,
         response_mime_type="application/json",
-        max_output_tokens=2048,
+        max_output_tokens=4096,
     )
 
-    for attempt in range(max_retries):
-        try:
-            response = client.models.generate_content(
-                model=AI_MODEL, contents=prompt, config=config
-            )
-            raw_text = (getattr(response, "text", None) or "").strip()
-            cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.MULTILINE).strip()
-            data = json.loads(cleaned)
-            return data, None
-        except Exception as e:
-            if attempt == max_retries - 1:
-                return None, str(e)
-            time.sleep(2)
-    return None, "AI analysis failed."
+    primary = os.environ.get("SHEALDX_MODEL", "").strip() or AI_MODEL
+    models = [primary] + [m for m in AI_MODEL_FALLBACKS if m != primary]
+
+    last_error = "AI analysis failed."
+    for model in models:
+        for attempt in range(max_retries):
+            try:
+                response = client.models.generate_content(
+                    model=model, contents=prompt, config=config
+                )
+                raw_text = (getattr(response, "text", None) or "").strip()
+                cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.MULTILINE).strip()
+                data = json.loads(cleaned)
+                data["model_used"] = model
+                return data, None
+            except Exception as e:  # noqa: BLE001
+                last_error = f"{model}: {e}"
+                msg = str(e)
+                if _is_model_missing_error(msg):
+                    break  # this model name isn't available -> next model
+                if attempt == max_retries - 1:
+                    break  # give up on this model -> next model
+                if _is_overloaded_error(msg):
+                    # 2s, 4s, 8s ... + jitter
+                    time.sleep(2 ** (attempt + 1) + random.uniform(0, 1))
+                else:
+                    time.sleep(1.5)  # e.g. malformed JSON -> quick retry
+    return None, last_error
 
 
 def combine_verdict(heuristic: dict, ai_result: dict | None) -> dict:
@@ -1052,7 +1086,14 @@ def main():
             with st.expander("📋 View Structured Response Data (JSON)"):
                 st.code(json.dumps(ai_result, indent=4), language="json")
         else:
-            st.warning(f"AI analysis unavailable: {ai_error}")
+            st.warning(
+                "🤖 The AI engine is temporarily busy (Google's servers are under high demand), "
+                "so this verdict is based on the **deterministic security audit** only "
+                "(URL heuristics, SSL, domain age and live content). Click **Analyze URL** again in a minute "
+                "to get the full AI analysis."
+            )
+            with st.expander("Technical error details"):
+                st.code(str(ai_error))
 
     st.divider()
     st.caption("Analysis completed successfully.")
